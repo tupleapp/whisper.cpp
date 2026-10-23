@@ -1,12 +1,78 @@
 #include "whisper.h"
+#include "ggml.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+
+struct buffer_source {
+    const std::vector<uint8_t> & data;
+    size_t pos;
+};
+
+static size_t buffer_read(void * ctx, void * output, size_t read_size) {
+    auto * src = (buffer_source *) ctx;
+    const size_t n = std::min(read_size, src->data.size() - src->pos);
+    memcpy(output, src->data.data() + src->pos, n);
+    src->pos += n;
+    return n;
+}
+
+static bool buffer_eof(void * ctx) {
+    auto * src = (buffer_source *) ctx;
+    return src->pos >= src->data.size();
+}
+
+static void buffer_close(void *) {}
+
+static std::vector<uint8_t> read_file(const char * path) {
+    std::ifstream f(path, std::ios::binary);
+    assert(f);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
+}
+
+static void append_i32(std::vector<uint8_t> & data, int32_t v) {
+    const auto * p = (const uint8_t *) &v;
+    data.insert(data.end(), p, p + sizeof(v));
+}
+
+// A 1-d tensor header followed by its f32 data: n_dims, name length, ttype, ne[0], name, data.
+static std::vector<uint8_t> with_tensor(std::vector<uint8_t> model, const std::string & name, int32_t ne0, int32_t ttype) {
+    append_i32(model, 1);
+    append_i32(model, (int32_t) name.size());
+    append_i32(model, ttype);
+    append_i32(model, ne0);
+    model.insert(model.end(), name.begin(), name.end());
+    model.resize(model.size() + ne0 * sizeof(float));
+    return model;
+}
+
+static whisper_context * load_whisper(const std::vector<uint8_t> & model) {
+    buffer_source src = { model, 0 };
+    whisper_model_loader loader = { &src, buffer_read, buffer_eof, buffer_close };
+    struct whisper_context_params cparams = whisper_context_default_params();
+    cparams.use_gpu = false;
+    return whisper_init_with_params(&loader, cparams);
+}
+
+static whisper_vad_context * load_vad(const std::vector<uint8_t> & model) {
+    buffer_source src = { model, 0 };
+    whisper_model_loader loader = { &src, buffer_read, buffer_eof, buffer_close };
+    struct whisper_vad_context_params vparams = whisper_vad_default_context_params();
+    vparams.use_gpu = false;
+    return whisper_vad_init_with_params(&loader, vparams);
+}
 
 int main() {
     struct whisper_context_params cparams = whisper_context_default_params();
@@ -18,6 +84,33 @@ int main() {
     uint8_t truncated[8] = { 0 };
     struct whisper_context * ctx_trunc = whisper_init_from_buffer_with_params(truncated, sizeof(truncated), cparams);
     assert(ctx_trunc == nullptr);
+
+    // Tensor types outside [0, GGML_TYPE_COUNT) must be rejected before they index ggml's type
+    // table (CVE-2026-110810). Each tensor's name and shape are valid, so only its type is wrong.
+    std::string log;
+    whisper_log_set([](ggml_log_level, const char * text, void * user_data) {
+        *(std::string *) user_data += text;
+    }, &log);
+
+    // The test model holds the hparams, mel filters and vocab but no tensors.
+    const std::vector<uint8_t> whisper_model = read_file(WHISPER_MODEL_PATH);
+    int32_t n_audio_state;
+    memcpy(&n_audio_state, whisper_model.data() + 3 * sizeof(int32_t), sizeof(n_audio_state));
+
+    // The VAD test model is complete; a repeated tensor at the end is read like any other.
+    const std::vector<uint8_t> vad_model = read_file(VAD_MODEL_PATH);
+
+    for (int32_t ttype : { -1, (int32_t) GGML_TYPE_COUNT, INT32_MAX }) {
+        log.clear();
+        assert(load_whisper(with_tensor(whisper_model, "encoder.ln_post.weight", n_audio_state, ttype)) == nullptr);
+        assert(log.find("invalid ttype " + std::to_string(ttype)) != std::string::npos);
+
+        log.clear();
+        assert(load_vad(with_tensor(vad_model, "_model.decoder.decoder.2.bias", 1, ttype)) == nullptr);
+        assert(log.find("invalid ttype " + std::to_string(ttype)) != std::string::npos);
+    }
+
+    whisper_log_set(nullptr, nullptr);
 
     printf("test-whisper-buffer-loader: OK\n");
     return 0;
