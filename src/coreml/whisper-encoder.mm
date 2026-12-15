@@ -7,6 +7,7 @@
 
 #import <CoreML/CoreML.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 
 #if __cplusplus
@@ -46,26 +47,49 @@ void whisper_coreml_free(struct whisper_coreml_context * ctx) {
     delete ctx;
 }
 
-void whisper_coreml_encode(
+static void whisper_coreml_set_error(char * error, size_t error_size, NSString * message) {
+    snprintf(error, error_size, "%s", message.UTF8String);
+}
+
+bool whisper_coreml_encode(
         const whisper_coreml_context * ctx,
                              int64_t   n_ctx,
                              int64_t   n_mel,
                                float * mel,
-                               float * out) {
-    MLMultiArray * inMultiArray = [
-        [MLMultiArray alloc] initWithDataPointer: mel
-                                           shape: @[@1, @(n_mel), @(n_ctx)]
-                                        dataType: MLMultiArrayDataTypeFloat32
-                                         strides: @[@(n_ctx*n_mel), @(n_ctx), @1]
-                                     deallocator: nil
-                                           error: nil
-    ];
-
+                               float * out,
+                                char * error,
+                              size_t   error_size) {
     @autoreleasepool {
-        whisper_encoder_implOutput * outCoreML = [(__bridge id) ctx->data predictionFromLogmel_data:inMultiArray error:nil];
+        NSError * err = nil;
+        MLMultiArray * inMultiArray = [
+            [MLMultiArray alloc] initWithDataPointer: mel
+                                               shape: @[@1, @(n_mel), @(n_ctx)]
+                                            dataType: MLMultiArrayDataTypeFloat32
+                                             strides: @[@(n_ctx*n_mel), @(n_ctx), @1]
+                                         deallocator: nil
+                                               error: &err
+        ];
+        if (!inMultiArray) {
+            whisper_coreml_set_error(error, error_size, err.localizedDescription ?: @"input array not created");
+            return false;
+        }
+
+        whisper_encoder_implOutput * outCoreML = nil;
+        @try {
+            outCoreML = [(__bridge id) ctx->data predictionFromLogmel_data:inMultiArray error:&err];
+        } @catch (NSException * exception) {
+            whisper_coreml_set_error(error, error_size, [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason]);
+            return false;
+        }
+        if (!outCoreML) {
+            whisper_coreml_set_error(error, error_size, err.localizedDescription ?: @"no output");
+            return false;
+        }
 
         memcpy(out, outCoreML.output.dataPointer, outCoreML.output.count * sizeof(float));
     }
+
+    return true;
 }
 
 #if __cplusplus

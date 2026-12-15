@@ -2448,7 +2448,11 @@ static bool whisper_encode_internal(
             ggml_backend_sched_reset(sched);
 
 #if defined(WHISPER_USE_COREML)
-            whisper_coreml_encode(wstate.ctx_coreml, mel->ne[0], mel->ne[1], (float *) mel->data, (float *) wstate.embd_enc->data);
+            char error[256];
+            if (!whisper_coreml_encode(wstate.ctx_coreml, mel->ne[0], mel->ne[1], (float *) mel->data, (float *) wstate.embd_enc->data, error, sizeof(error))) {
+                WHISPER_LOG_ERROR("%s: Core ML encoder failed: %s\n", __func__, error);
+                return false;
+            }
 #elif defined(WHISPER_USE_VITISAI)
             if (whisper_vitisai_has_cross_proj(wstate.ctx_vitisai)) {
                 const auto & hp = wctx.model.hparams;
