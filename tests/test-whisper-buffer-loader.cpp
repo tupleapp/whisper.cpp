@@ -47,6 +47,11 @@ static void append_i32(std::vector<uint8_t> & data, int32_t v) {
     data.insert(data.end(), p, p + sizeof(v));
 }
 
+static std::vector<uint8_t> with_n_vocab(std::vector<uint8_t> model, int32_t n_vocab) {
+    memcpy(model.data() + 1 * sizeof(int32_t), &n_vocab, sizeof(n_vocab));
+    return model;
+}
+
 // A 1-d tensor header followed by its f32 data: n_dims, name length, ttype, ne[0], name, data.
 static std::vector<uint8_t> with_tensor(std::vector<uint8_t> model, const std::string & name, int32_t ne0, int32_t ttype) {
     append_i32(model, 1);
@@ -108,6 +113,14 @@ int main() {
         log.clear();
         assert(load_vad(with_tensor(vad_model, "_model.decoder.decoder.2.bias", 1, ttype)) == nullptr);
         assert(log.find("invalid ttype " + std::to_string(ttype)) != std::string::npos);
+    }
+
+    // Vocab sizes at or below token_beg must be rejected so special token ids remain valid
+    // indices into the logits buffer (ggml-org/whisper.cpp#4097).
+    for (int32_t bad_n_vocab : { -1, 0, 100, 50363 }) {
+        log.clear();
+        assert(load_whisper(with_n_vocab(whisper_model, bad_n_vocab)) == nullptr);
+        assert(log.find("must be greater than token_beg") != std::string::npos);
     }
 
     whisper_log_set(nullptr, nullptr);
