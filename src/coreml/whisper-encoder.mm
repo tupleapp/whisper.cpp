@@ -81,12 +81,14 @@ bool whisper_coreml_encode(
             whisper_coreml_set_error(error, error_size, [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason]);
             return false;
         }
-        if (!outCoreML) {
+        MLMultiArray * output = outCoreML.output;
+        const void * output_data = output ? output.dataPointer : nullptr;
+        if (!output_data) {
             whisper_coreml_set_error(error, error_size, err.localizedDescription ?: @"no output");
             return false;
         }
 
-        memcpy(out, outCoreML.output.dataPointer, outCoreML.output.count * sizeof(float));
+        memcpy(out, output_data, output.count * sizeof(float));
     }
 
     return true;
