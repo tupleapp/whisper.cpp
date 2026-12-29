@@ -31,6 +31,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <random>
 #include <regex>
 #include <set>
@@ -3834,7 +3835,7 @@ struct whisper_context * whisper_init_with_params_no_state(struct whisper_model_
     if (!model_loaded) {
         loader->close(loader->context);
         WHISPER_LOG_ERROR("%s: failed to load model\n", __func__);
-        delete ctx;
+        whisper_free(ctx);
         return nullptr;
     }
 
@@ -4471,9 +4472,9 @@ const char * whisper_print_system_info(void) {
 
 struct whisper_vad_hparams {
     int32_t   n_encoder_layers;
-    int32_t * encoder_in_channels;
-    int32_t * encoder_out_channels;
-    int32_t * kernel_sizes;
+    int32_t * encoder_in_channels = nullptr;
+    int32_t * encoder_out_channels = nullptr;
+    int32_t * kernel_sizes = nullptr;
     int32_t   lstm_input_size;
     int32_t   lstm_hidden_size;
     int32_t   final_conv_in;
@@ -4898,7 +4899,7 @@ struct whisper_vad_context * whisper_vad_init_with_params(
         }
     }
 
-    whisper_vad_context * vctx = new whisper_vad_context;
+    std::unique_ptr<whisper_vad_context, decltype(&whisper_vad_free)> vctx(new whisper_vad_context, whisper_vad_free);
     vctx->n_threads = params.n_threads;
     vctx->params.use_gpu = params.use_gpu;
     vctx->params.gpu_device = params.gpu_device;
@@ -5212,12 +5213,11 @@ struct whisper_vad_context * whisper_vad_init_with_params(
 
     }
 
-    if (!whisper_vad_init_context(vctx)) {
-        whisper_vad_free(vctx);
+    if (!whisper_vad_init_context(vctx.get())) {
         return nullptr;
     }
 
-    return vctx;
+    return vctx.release();
 }
 
 void whisper_vad_reset_state(whisper_vad_context * vctx) {
