@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef NDEBUG
@@ -47,13 +48,25 @@ static void append_i32(std::vector<uint8_t> & data, int32_t v) {
     data.insert(data.end(), p, p + sizeof(v));
 }
 
-// A 1-d tensor header followed by its f32 data: n_dims, name length, ttype, ne[0], name, data.
-static std::vector<uint8_t> with_tensor(std::vector<uint8_t> model, const std::string & name, int32_t ne0, int32_t ttype) {
-    append_i32(model, 1);
+static std::vector<uint8_t> with_n_vocab(std::vector<uint8_t> model, int32_t n_vocab) {
+    memcpy(model.data() + 1 * sizeof(int32_t), &n_vocab, sizeof(n_vocab));
+    return model;
+}
+
+static std::vector<uint8_t> with_tensor_header(std::vector<uint8_t> model, const std::string & name, int32_t n_dims, const std::vector<int32_t> & shape, int32_t ttype) {
+    append_i32(model, n_dims);
     append_i32(model, (int32_t) name.size());
     append_i32(model, ttype);
-    append_i32(model, ne0);
+    for (int32_t ne : shape) {
+        append_i32(model, ne);
+    }
     model.insert(model.end(), name.begin(), name.end());
+    return model;
+}
+
+// A 1-d tensor header followed by its f32 data: n_dims, name length, ttype, ne[0], name, data.
+static std::vector<uint8_t> with_tensor(std::vector<uint8_t> model, const std::string & name, int32_t ne0, int32_t ttype) {
+    model = with_tensor_header(std::move(model), name, 1, { ne0 }, ttype);
     model.resize(model.size() + ne0 * sizeof(float));
     return model;
 }
@@ -93,7 +106,7 @@ int main() {
     }, &log);
 
     // The test model holds the hparams, mel filters and vocab but no tensors.
-    const std::vector<uint8_t> whisper_model = read_file(WHISPER_MODEL_PATH);
+    std::vector<uint8_t> whisper_model = read_file(WHISPER_MODEL_PATH);
     int32_t n_audio_state;
     memcpy(&n_audio_state, whisper_model.data() + 3 * sizeof(int32_t), sizeof(n_audio_state));
 
@@ -109,6 +122,55 @@ int main() {
         assert(load_vad(with_tensor(vad_model, "_model.decoder.decoder.2.bias", 1, ttype)) == nullptr);
         assert(log.find("invalid ttype " + std::to_string(ttype)) != std::string::npos);
     }
+
+    // Tensor headers with invalid dimension counts must be rejected by both loaders.
+    for (int32_t n_dims : { -1, 5 }) {
+        log.clear();
+        assert(load_whisper(with_tensor_header(whisper_model, "encoder.ln_post.weight", n_dims, {}, GGML_TYPE_F32)) == nullptr);
+        assert(log.find("invalid n_dims " + std::to_string(n_dims)) != std::string::npos);
+
+        log.clear();
+        assert(load_vad(with_tensor_header(vad_model, "_model.encoder.0.reparam_conv.weight", n_dims, {}, GGML_TYPE_F16)) == nullptr);
+        assert(log.find("invalid n_dims " + std::to_string(n_dims)) != std::string::npos);
+    }
+
+    // The element count and shape checks are distinct: a wrong count must be rejected
+    // before reading tensor data, while a matching count with a wrong shape must also fail.
+    log.clear();
+    assert(load_whisper(with_tensor_header(whisper_model, "encoder.ln_post.weight", 1, { n_audio_state + 1 }, GGML_TYPE_F32)) == nullptr);
+    assert(log.find("has wrong size in model file") != std::string::npos);
+    log.clear();
+    assert(load_whisper(with_tensor_header(whisper_model, "encoder.ln_post.weight", 2, { 1, n_audio_state }, GGML_TYPE_F32)) == nullptr);
+    assert(log.find("has wrong shape in model file") != std::string::npos);
+
+    log.clear();
+    assert(load_vad(with_tensor_header(vad_model, "_model.encoder.0.reparam_conv.weight", 3, { 3, 129, 127 }, GGML_TYPE_F16)) == nullptr);
+    assert(log.find("has wrong size in model file") != std::string::npos);
+    log.clear();
+    assert(load_vad(with_tensor_header(vad_model, "_model.encoder.0.reparam_conv.weight", 3, { 129, 3, 128 }, GGML_TYPE_F16)) == nullptr);
+    assert(log.find("has wrong shape in model file") != std::string::npos);
+
+    // Vocab sizes at or below token_beg must be rejected so special token ids remain valid
+    // indices into the logits buffer (ggml-org/whisper.cpp#4097).
+    for (int32_t bad_n_vocab : { -1, 0, 100, 50363 }) {
+        log.clear();
+        assert(load_whisper(with_n_vocab(whisper_model, bad_n_vocab)) == nullptr);
+        assert(log.find("must be greater than token_beg") != std::string::npos);
+    }
+
+    // The multilingual shift makes n_vocab <= token_beg unreachable in this branch.
+    whisper_context * multilingual = whisper_init_from_buffer_with_params_no_state(whisper_model.data(), whisper_model.size(), cparams);
+    assert(multilingual != nullptr);
+    assert(whisper_is_multilingual(multilingual) == 1);
+    const int32_t n_vocab = whisper_n_vocab(multilingual);
+    assert(n_vocab == 51865);
+    assert(whisper_token_beg(multilingual) == n_vocab - 1501);
+    const int32_t n_text_state = whisper_model_n_text_state(multilingual);
+    whisper_free(multilingual);
+
+    log.clear();
+    assert(load_whisper(with_tensor_header(whisper_model, "decoder.token_embedding.weight", 2, { n_text_state, n_vocab - 1 }, GGML_TYPE_F16)) == nullptr);
+    assert(log.find("tensor 'decoder.token_embedding.weight' has wrong size in model file") != std::string::npos);
 
     whisper_log_set(nullptr, nullptr);
 
